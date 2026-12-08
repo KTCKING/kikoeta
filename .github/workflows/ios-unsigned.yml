@@ -1,0 +1,128 @@
+name: iOS unsigned IPA
+
+# 在 GitHub 托管的 macOS runner 上出未签名 IPA，用于 Sideloadly / AltStore / SideStore 侧载。
+# 无需本机装 Xcode。
+
+on:
+  workflow_dispatch:
+    inputs:
+      flutter_channel:
+        description: Flutter channel
+        type: choice
+        default: stable
+        options: [stable, beta]
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: ios-unsigned-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15          # arm64；若 runner 不可用可退回 macos-latest
+    timeout-minutes: 120
+    env:
+      SKIP_POD: '1'            # apply_port.sh 里跳过 pod install，交给 flutter build
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: ${{ github.event.inputs.flutter_channel || 'stable' }}
+          cache: true
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      # cargokit 会在 pod 阶段调 cargo，缓存能省下大部分编译时间
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/rust/target
+          key: cargo-ios-${{ hashFiles('app/rust/Cargo.lock') }}
+          restore-keys: cargo-ios-
+
+      - name: Toolchain info
+        run: |
+          flutter --version
+          rustc --version
+          pod --version
+          xcodebuild -version
+
+      - name: Apply iOS port (idempotent)
+        run: |
+          chmod +x kikoeta-ios-port/apply_port.sh kikoeta-ios-port/package_ipa.sh
+          ./kikoeta-ios-port/apply_port.sh app
+
+      - name: Apply Dart patches (idempotent)
+        run: |
+          set -e
+          shopt -s nullglob
+          for p in kikoeta-ios-port/patches/*.patch; do
+            # 幂等判定：取补丁里第一条新增代码行当哨兵。
+            # 不能用 git apply -R --check，因为后一个补丁会改动前一个补丁的上下文。
+            marker=$(grep -m1 '^+[^+]' "$p" | sed -e 's/^+//' -e 's/^[[:space:]]*//')
+            if [ -n "$marker" ] && grep -rqF --include='*.dart' -- "$marker" app/lib; then
+              echo "==> 已存在，跳过 $p"
+              continue
+            fi
+            if git apply --check -p1 "$p" 2>/dev/null; then
+              git apply -p1 "$p"
+              echo "==> 已应用 $p"
+            else
+              echo "::error::无法应用 $p：上游代码已变动，需要手动 rebase"
+              exit 1
+            fi
+          done
+          git --no-pager diff --stat
+
+      - name: Verify critical plist keys
+        run: |
+          python3 - <<'PY'
+          import plistlib, sys
+          with open('app/ios/Runner/Info.plist', 'rb') as fp:
+              d = plistlib.load(fp)
+          assert d.get('UIBackgroundModes') == ['audio'], '缺少 UIBackgroundModes=audio，后台播放不会生效'
+          assert 'NSAppTransportSecurity' in d, '缺少 ATS 例外，http 自建站会连不上'
+          assert d.get('UIFileSharingEnabled') is True, '缺少文件共享开关'
+          print('Info.plist OK')
+          PY
+
+      - name: Build (unsigned)
+        run: |
+          set -o pipefail
+          cd app
+          flutter build ios --release --no-codesign 2>&1 | tee ../build.log
+
+      - name: Package IPA
+        run: |
+          bash kikoeta-ios-port/package_ipa.sh \
+            app/build/ios/iphoneos/Runner.app \
+            "out/Kikoeta-unsigned-${{ github.run_number }}.ipa"
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: kikoeta-ios-unsigned-${{ github.run_number }}
+          path: out/*.ipa
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}
+          path: build.log
+          retention-days: 7
+          if-no-files-found: warn

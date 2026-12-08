@@ -1,0 +1,487 @@
+diff --git a/app/lib/data.dart b/app/lib/data.dart
+index fb1eed5..f8517b9 100644
+--- a/app/lib/data.dart
++++ b/app/lib/data.dart
+@@ -2050,6 +2050,8 @@ class AppState extends ChangeNotifier {
+     httpProxyEnabled = v;
+     SettingsStore.set('http_proxy_enabled', v ? '1' : '0');
+     _updateDlsiteProxy();
++    // iOS 没有 Rust 代理进程，代理要即时下发给 mpv（http-proxy 属性）。
++    unawaited(AppPlayer.instance.configureIosDirectNetwork());
+     notifyListeners();
+   }
+ 
+@@ -2057,6 +2059,7 @@ class AppState extends ChangeNotifier {
+     httpProxyUrl = v.trim();
+     SettingsStore.set('http_proxy', httpProxyUrl);
+     _updateDlsiteProxy();
++    unawaited(AppPlayer.instance.configureIosDirectNetwork());
+     notifyListeners();
+   }
+ 
+diff --git a/app/lib/main.dart b/app/lib/main.dart
+index 6c4b90e..dac7379 100644
+--- a/app/lib/main.dart
++++ b/app/lib/main.dart
+@@ -118,6 +118,9 @@ Future<void> main() async {
+   // 否则后台播放会被系统直接切掉。
+   if (!kIsWeb && Platform.isIOS) {
+     _bindIosNowPlaying();
++    // iOS 直连媒体源（本地流代理会被后台挂起冻结）；用户配置的 HTTP 代理
++    // 转交给 mpv 的 http-proxy 属性。
++    await AppPlayer.instance.configureIosDirectNetwork();
+   }
+   // 播放器为全局单例：退出播放器页后仍把播放状态同步给应用
+   AppPlayer.instance.playing.listen((p) {
+diff --git a/app/lib/pages/lyrics_library_page.dart b/app/lib/pages/lyrics_library_page.dart
+index b2971b9..5c73cd3 100644
+--- a/app/lib/pages/lyrics_library_page.dart
++++ b/app/lib/pages/lyrics_library_page.dart
+@@ -1,5 +1,4 @@
+ import 'dart:async';
+-import 'dart:io';
+ 
+ import 'package:file_picker/file_picker.dart';
+ import 'package:flutter/foundation.dart';
+@@ -423,19 +422,6 @@ class _LyricsLibraryPageState extends State<LyricsLibraryPage> {
+           sourceNames[path] = file.name;
+         }
+       } else {
+-        // iOS 沙盒里无法按路径读取用户选中的任意文件夹（file_picker 拿到的
+-        // security-scoped 目录在导入流程中会读到 0 个文件），改走「文件」App 投放。
+-        if (Platform.isIOS) {
+-          if (!mounted) return;
+-          ScaffoldMessenger.of(context).showSnackBar(
+-            const SnackBar(
+-              content: Text(
+-                'iOS 请用「文件」App 把歌词放到「我的 iPhone › Kikoeta」下，再刷新歌词库。',
+-              ),
+-            ),
+-          );
+-          return;
+-        }
+         final selection = await LyricsFolderImport.pickDirectory(
+           dialogTitle: l10n.lyricsLibraryPageSelectionDialogTitle,
+         );
+diff --git a/app/lib/pages/settings_page.dart b/app/lib/pages/settings_page.dart
+index ff284e5..e31ec1b 100644
+--- a/app/lib/pages/settings_page.dart
++++ b/app/lib/pages/settings_page.dart
+@@ -738,131 +738,131 @@ class _SettingsPageState extends State<SettingsPage> {
+                 _section(
+                   'lyrics_desktop',
+                   context.l10n.settingsPageSectionsSection6,
+-                _group([
+-                  _switchRow(
+-                    Icons.lyrics_outlined,
+-                    context.l10n.desktopLyrics,
+-                    context.l10n.settingsPageSectionsSwitchRow9,
+-                    app.desktopLyricsOn,
+-                    (v) async {
+-                      final l10n = context.l10n;
+-                      if (v && Platform.isAndroid) {
+-                        // 开启时先请求悬浮窗权限（未授权会拉起系统授权页）
+-                        final ok = await AndroidLyricsOverlay.instance
+-                            .requestPermission();
+-                        if (!ok) {
+-                          if (mounted) {
+-                            _toast(l10n.playerPageToggleDesktopLyricsToast);
+-                          }
+-                          return; // 保持关闭
+-                        }
+-                      }
+-                      app.setDesktopLyricsOn(v);
+-                    },
+-                  ),
+-                  // iOS 的后台挂起会让该 HTTP 服务停摆，入口隐藏
+-                  if (!Platform.isIOS)
++                  _group([
+                     _switchRow(
+-                      Icons.cell_tower,
+-                    context.l10n.settingsPageSectionsSwitchRow2,
+-                    context.l10n.settingsPageSectionsSwitchRow25,
+-                    app.lyricsLibraryBroadcastOn,
+-                    (v) async {
+-                      final l10n = context.l10n;
+-                      try {
+-                        await LyricsLibraryBroadcastService.instance.setEnabled(
+-                          v,
+-                        );
+-                        app.setLyricsLibraryBroadcastOn(v);
+-                      } catch (e) {
+-                        if (mounted) {
+-                          _toast(
+-                            v
+-                                ? l10n.settingsPageSectionsToast5(
+-                                    (e).toString(),
+-                                  )
+-                                : l10n.settingsPageSectionsToast4(
+-                                    (e).toString(),
+-                                  ),
+-                          );
++                      Icons.lyrics_outlined,
++                      context.l10n.desktopLyrics,
++                      context.l10n.settingsPageSectionsSwitchRow9,
++                      app.desktopLyricsOn,
++                      (v) async {
++                        final l10n = context.l10n;
++                        if (v && Platform.isAndroid) {
++                          // 开启时先请求悬浮窗权限（未授权会拉起系统授权页）
++                          final ok = await AndroidLyricsOverlay.instance
++                              .requestPermission();
++                          if (!ok) {
++                            if (mounted) {
++                              _toast(l10n.playerPageToggleDesktopLyricsToast);
++                            }
++                            return; // 保持关闭
++                          }
+                         }
+-                      }
+-                    },
+-                  ),
+-                  _lyricsSliderRow(
+-                    icon: Icons.format_size,
+-                    label: context.l10n.settingsPageSectionsText6,
+-                    displayValue: '${app.lyricsFontSize.round()}',
+-                    value: app.lyricsFontSize,
+-                    min: 12,
+-                    max: 64,
+-                    onChanged: app.setLyricsFontSize,
+-                    padding: const EdgeInsets.fromLTRB(14, 4, 14, 4),
+-                  ),
+-                  _colorRow(
+-                    icon: Icons.palette_outlined,
+-                    label: context.l10n.settingsPageSectionsLabel,
+-                    value: app.lyricsColor,
+-                    onChanged: (v) => app.setLyricsColor(v),
+-                    hexCtrl: _colorHexCtrl,
+-                  ),
+-                  _colorRow(
+-                    icon: Icons.border_color_outlined,
+-                    label: context.l10n.settingsPageSectionsLabel2,
+-                    value: app.lyricsOutlineColor,
+-                    onChanged: (v) => app.setLyricsOutlineColor(v),
+-                    hexCtrl: _outlineHexCtrl,
+-                  ),
+-                  _lyricsSliderRow(
+-                    icon: Icons.line_weight,
+-                    label: context.l10n.settingsPageSectionsText5,
+-                    displayValue: app.lyricsOutlineWidth.toStringAsFixed(1),
+-                    value: app.lyricsOutlineWidth,
+-                    min: 0,
+-                    max: 4,
+-                    divisions: 8,
+-                    onChanged: app.setLyricsOutlineWidth,
+-                  ),
+-                  if (defaultTargetPlatform == TargetPlatform.windows ||
+-                      defaultTargetPlatform == TargetPlatform.android) ...[
++                        app.setDesktopLyricsOn(v);
++                      },
++                    ),
++                    // iOS 的后台挂起会让该 HTTP 服务停摆，入口隐藏
++                    if (!Platform.isIOS)
++                      _switchRow(
++                        Icons.cell_tower,
++                        context.l10n.settingsPageSectionsSwitchRow2,
++                        context.l10n.settingsPageSectionsSwitchRow25,
++                        app.lyricsLibraryBroadcastOn,
++                        (v) async {
++                          final l10n = context.l10n;
++                          try {
++                            await LyricsLibraryBroadcastService.instance.setEnabled(
++                              v,
++                            );
++                            app.setLyricsLibraryBroadcastOn(v);
++                          } catch (e) {
++                            if (mounted) {
++                              _toast(
++                                v
++                                    ? l10n.settingsPageSectionsToast5(
++                                        (e).toString(),
++                                      )
++                                    : l10n.settingsPageSectionsToast4(
++                                        (e).toString(),
++                                      ),
++                              );
++                            }
++                          }
++                        },
++                      ),
+                     _lyricsSliderRow(
+-                      icon: Icons.opacity,
+-                      label: context.l10n.lyricsOpacity,
+-                      displayValue: '${app.lyricsOpacityPercent}%',
+-                      value: app.lyricsOpacityPercent.toDouble(),
+-                      min: 10,
+-                      max: 100,
+-                      divisions: 18,
+-                      onChanged: (v) => app.setLyricsOpacityPercent(v.round()),
++                      icon: Icons.format_size,
++                      label: context.l10n.settingsPageSectionsText6,
++                      displayValue: '${app.lyricsFontSize.round()}',
++                      value: app.lyricsFontSize,
++                      min: 12,
++                      max: 64,
++                      onChanged: app.setLyricsFontSize,
++                      padding: const EdgeInsets.fromLTRB(14, 4, 14, 4),
+                     ),
+-                    _switchRow(
+-                      Icons.font_download_outlined,
+-                      context.l10n.lyricsFollowSystemFont,
+-                      null,
+-                      app.lyricsFollowSystemFont,
+-                      app.setLyricsFollowSystemFont,
++                    _colorRow(
++                      icon: Icons.palette_outlined,
++                      label: context.l10n.settingsPageSectionsLabel,
++                      value: app.lyricsColor,
++                      onChanged: (v) => app.setLyricsColor(v),
++                      hexCtrl: _colorHexCtrl,
+                     ),
+-                  ],
+-                  if (defaultTargetPlatform == TargetPlatform.android)
+-                    _switchRow(
+-                      Icons.lock_outline,
+-                      context.l10n.lockDesktopLyrics,
+-                      context.l10n.androidLyricsLockDescription,
+-                      app.lyricsLockedAndroid,
+-                      app.setLyricsLockedAndroid,
+-                      showDivider: false,
+-                    )
+-                  else
+-                    _lockRow(
+-                      context.l10n.settingsPageSectionsLockRow,
+-                      app.lyricsLockedDesktop,
+-                      () => app.setLyricsLockedDesktop(false),
+-                      showDivider: false,
++                    _colorRow(
++                      icon: Icons.border_color_outlined,
++                      label: context.l10n.settingsPageSectionsLabel2,
++                      value: app.lyricsOutlineColor,
++                      onChanged: (v) => app.setLyricsOutlineColor(v),
++                      hexCtrl: _outlineHexCtrl,
+                     ),
+-                ]),
+-                rootVisible: false,
+-                rootCardRadius: BorderRadius.zero,
+-              ),
++                    _lyricsSliderRow(
++                      icon: Icons.line_weight,
++                      label: context.l10n.settingsPageSectionsText5,
++                      displayValue: app.lyricsOutlineWidth.toStringAsFixed(1),
++                      value: app.lyricsOutlineWidth,
++                      min: 0,
++                      max: 4,
++                      divisions: 8,
++                      onChanged: app.setLyricsOutlineWidth,
++                    ),
++                    if (defaultTargetPlatform == TargetPlatform.windows ||
++                        defaultTargetPlatform == TargetPlatform.android) ...[
++                      _lyricsSliderRow(
++                        icon: Icons.opacity,
++                        label: context.l10n.lyricsOpacity,
++                        displayValue: '${app.lyricsOpacityPercent}%',
++                        value: app.lyricsOpacityPercent.toDouble(),
++                        min: 10,
++                        max: 100,
++                        divisions: 18,
++                        onChanged: (v) => app.setLyricsOpacityPercent(v.round()),
++                      ),
++                      _switchRow(
++                        Icons.font_download_outlined,
++                        context.l10n.lyricsFollowSystemFont,
++                        null,
++                        app.lyricsFollowSystemFont,
++                        app.setLyricsFollowSystemFont,
++                      ),
++                    ],
++                    if (defaultTargetPlatform == TargetPlatform.android)
++                      _switchRow(
++                        Icons.lock_outline,
++                        context.l10n.lockDesktopLyrics,
++                        context.l10n.androidLyricsLockDescription,
++                        app.lyricsLockedAndroid,
++                        app.setLyricsLockedAndroid,
++                        showDivider: false,
++                      )
++                    else
++                      _lockRow(
++                        context.l10n.settingsPageSectionsLockRow,
++                        app.lyricsLockedDesktop,
++                        () => app.setLyricsLockedDesktop(false),
++                        showDivider: false,
++                      ),
++                  ]),
++                  rootVisible: false,
++                  rootCardRadius: BorderRadius.zero,
++                ),
+               _section(
+                 'playback',
+                 context.l10n.play,
+diff --git a/app/lib/services/download_service.dart b/app/lib/services/download_service.dart
+index bc837dc..ecbd387 100644
+--- a/app/lib/services/download_service.dart
++++ b/app/lib/services/download_service.dart
+@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
+ 
+ import '../data.dart';
+ import '../src/rust/api/proxy.dart';
++import '../src/rust/api/simple.dart' show getToken;
+ import 'api_service.dart';
+ import 'app_log.dart';
+ import 'app_paths.dart';
+@@ -20,6 +21,17 @@ import '../l10n/tag_names.dart';
+ const _libraryKey = 'voice_downloads';
+ const _maxConcurrentDownloads = 2;
+ 
++/// 直连媒体源时按源站补认证，等价于 Rust 流代理里的 `auth_header`。
++///
++/// 只有 iOS 会用到：那里的下载不经过本地代理（见 `downloadToFile` 调用点）。
++Map<String, String>? _directHeaders(String url) {
++  final uri = Uri.tryParse(url);
++  if (uri == null || !uri.hasScheme) return null;
++  final token = getToken(base: '${uri.scheme}://${uri.authority}');
++  if (token == null || token.isEmpty) return null;
++  return {'Authorization': 'Bearer $token'};
++}
++
+ enum VoiceDownloadStatus { queued, downloading, paused, completed, failed }
+ 
+ class VoiceDownload {
+@@ -755,10 +767,16 @@ class DownloadManager extends ChangeNotifier {
+           ? await ApiService.resolveActiveMediaUrl(url)
+           : url;
+       if (isCancelled()) throw const _DownloadCancelled();
++      // iOS 上本地流代理会随进程退后台被冻结，改为直连并在请求头里自带
++      // Authorization（桌面仍走代理，由 Rust 侧按源站补认证并处理 TLS）。
++      final directOnIos = Platform.isIOS && !isDlsitePlay;
+       await downloadToFile(
+         // The Rust stream proxy adds bearer auth by target origin. DLsite's
+         // signed CDN URL is already authorized and must be requested directly.
+-        uri: Uri.parse(isDlsitePlay ? requestUrl : _proxyUrl(requestUrl)),
++        uri: Uri.parse(
++          isDlsitePlay || directOnIos ? requestUrl : _proxyUrl(requestUrl),
++        ),
++        headers: directOnIos ? _directHeaders(requestUrl) : null,
+         sourceUrl: url,
+         target: target,
+         isCancelled: isCancelled,
+diff --git a/app/lib/services/download_transfer.dart b/app/lib/services/download_transfer.dart
+index 756a1a2..f3c87f2 100644
+--- a/app/lib/services/download_transfer.dart
++++ b/app/lib/services/download_transfer.dart
+@@ -16,6 +16,7 @@ Future<void> downloadToFile({
+   required void Function(HttpClientRequest?) onRequest,
+   required void Function(int downloaded, int total) onProgress,
+   void Function(void Function()? cancel)? onCancel,
++  Map<String, String>? headers,
+ }) async {
+   void checkCancelled() {
+     if (isCancelled()) throw const DownloadTransferCancelled();
+@@ -46,6 +47,8 @@ Future<void> downloadToFile({
+       final request = await client.getUrl(uri);
+       onRequest(request);
+       checkCancelled();
++      // 直连时（iOS）认证头由调用方提供；走 Rust 代理时由代理按源站补。
++      headers?.forEach((name, value) => request.headers.set(name, value));
+       request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
+       if (existing > 0 && saved != null) {
+         request.headers.set(HttpHeaders.rangeHeader, 'bytes=$existing-');
+diff --git a/app/lib/services/lyrics_folder_import.dart b/app/lib/services/lyrics_folder_import.dart
+index a09b15a..a92d0ec 100644
+--- a/app/lib/services/lyrics_folder_import.dart
++++ b/app/lib/services/lyrics_folder_import.dart
+@@ -3,6 +3,7 @@ import 'dart:io';
+ import 'package:file_picker/file_picker.dart';
+ import 'package:flutter/foundation.dart';
+ import 'package:flutter/services.dart';
++import 'package:kikoeta_ios_files/kikoeta_ios_files.dart';
+ 
+ /// 文件夹选择结果。
+ ///
+@@ -41,10 +42,24 @@ class LyricsFolderImport {
+ 
+   static bool get usesSaf => debugForceAndroid ?? Platform.isAndroid;
+ 
+-  /// 打开系统文件夹选择器。Android 上返回的是原生创建的缓存镜像目录。
++  /// iOS 用 UIDocumentPicker + security-scoped 授权（见 `kikoeta_ios_files`），
++  /// 与 Android 的 SAF 是同一类问题的两种系统解法。
++  static bool get usesIosPicker =>
++      !(debugForceAndroid ?? false) && Platform.isIOS;
++
++  /// 打开系统文件夹选择器。Android 上返回的是原生创建的缓存镜像目录，
++  /// iOS 上返回的是持有 security scope 的真实目录路径。
+   static Future<LyricsFolderSelection> pickDirectory({
+     String? dialogTitle,
+   }) async {
++    if (usesIosPicker) {
++      final picked = await IosFiles.pickFolder(extensions: lyricExtensions);
++      if (picked == null) return const LyricsFolderSelection.cancelled();
++      return LyricsFolderSelection(
++        picked.path,
++        fileCount: picked.fileCount,
++      );
++    }
+     if (!usesSaf) {
+       final path = await FilePicker.getDirectoryPath(dialogTitle: dialogTitle);
+       return LyricsFolderSelection(path);
+@@ -62,7 +77,13 @@ class LyricsFolderImport {
+ 
+   /// 删除 [pickDirectory] 在 Android 上创建的缓存镜像。原生侧在下次选择文件夹时
+   /// 也会清理，这里及时删除以免缓存堆积。
++  ///
++  /// iOS 上则是释放 security scope：不释放系统会认为应用仍占用用户目录。
+   static Future<void> releaseDirectory(String? path) async {
++    if (usesIosPicker) {
++      await IosFiles.release();
++      return;
++    }
+     if (path == null || !usesSaf) return;
+     try {
+       await channel.invokeMethod<void>('releaseLyricsFolder', {'path': path});
+diff --git a/app/lib/services/player_service.dart b/app/lib/services/player_service.dart
+index ccd069d..1e2f795 100644
+--- a/app/lib/services/player_service.dart
++++ b/app/lib/services/player_service.dart
+@@ -295,8 +295,16 @@ class AppPlayer {
+     bool includeAuthorization = true,
+   }) async {
+     final httpProxy = await httpProxyConfig();
++    // 本地流代理是为 Windows 的 Schannel 握手被重置准备的（由 Rust 侧的
++    // reqwest/rustls 代为完成 TLS）。iOS 上必须直连：进程退到后台后本地
++    // tiny_http 线程会被系统冻结，正在读的流会直接断，而 mpv 自己的 TLS
++    // 栈在 iOS 上没有这个问题，代理只多一次本地回环拷贝。
++    // iOS 配置了 HTTP 代理时由 mpv 的 `http-proxy` 属性处理（见
++    // configureIosDirectNetwork），因此这里同样按直连处理。
+     final direct =
+-        !includeAuthorization || (Platform.isAndroid && httpProxy == null);
++        !includeAuthorization ||
++        Platform.isIOS ||
++        (Platform.isAndroid && httpProxy == null);
+     final mediaUrl = direct ? url : apiStreamProxyUrl(url: url);
+     final uri = Uri.tryParse(url);
+     final base = uri == null || !uri.hasScheme
+@@ -743,6 +751,23 @@ class AppPlayer {
+     }
+   }
+ 
++  /// iOS 不走本地流代理，改由 mpv 直连（见 [_networkMedia]）。
++  ///
++  /// 直连之后用户配置的 HTTP 代理不会再经由 Rust 代理进程生效，需要交给 mpv
++  /// 自己的 `http-proxy` 属性；未配置时显式清空，避免从设置里关掉代理后
++  /// 仍沿用上一次的值。必须在首次 open 前调用，并在代理设置变化后重调。
++  Future<void> configureIosDirectNetwork() async {
++    if (!Platform.isIOS) return;
++    final platform = player.platform;
++    if (platform is! NativePlayer) return;
++    try {
++      final proxy = await httpProxyConfig();
++      await platform.setProperty('http-proxy', proxy ?? '');
++    } catch (_) {
++      // 旧版 libmpv 可能没有该属性：保持默认（无代理）即可。
++    }
++  }
++
+   /// 应用退出时释放（平时播放器常驻，不随页面销毁）
+   void dispose() {
+     _mediaGeneration++;

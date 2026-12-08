@@ -1,0 +1,18 @@
+name: kikoeta_ios_audio
+description: "Kikoeta iOS 音频会话与锁屏（Now Playing）桥接，仅 iOS 生效"
+version: 0.1.0
+publish_to: 'none'
+
+environment:
+  sdk: ">=3.4.0 <4.0.0"
+  flutter: ">=3.19.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      ios:
+        pluginClass: KikoetaIosAudioPlugin

@@ -1,0 +1,18 @@
+name: kikoeta_ios_files
+description: iOS 文件夹选择与 security-scoped 访问（替代 Android 的 SAF 目录授权）
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ">=3.3.0 <4.0.0"
+  flutter: ">=3.19.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      ios:
+        pluginClass: KikoetaIosFilesPlugin

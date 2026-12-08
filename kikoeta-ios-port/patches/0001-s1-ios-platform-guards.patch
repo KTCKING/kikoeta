@@ -1,0 +1,322 @@
+diff --git a/app/lib/data.dart b/app/lib/data.dart
+index cc5e8d3..fb1eed5 100644
+--- a/app/lib/data.dart
++++ b/app/lib/data.dart
+@@ -11,6 +11,7 @@ import 'services/audio_effects.dart';
+ import 'services/desktop_lyrics_shortcut.dart';
+ import 'services/dlsite_play_service.dart';
+ import 'services/dictation_queue.dart';
++import 'services/ios_now_playing_bridge.dart';
+ import 'l10n/app_language.dart';
+ import 'l10n/translation_language.dart';
+ import 'l10n/tag_names.dart';
+@@ -2192,6 +2193,8 @@ class AppState extends ChangeNotifier {
+     ignoreAudioFocus = v;
+     SettingsStore.set('ignore_audio_focus', v ? '1' : '0');
+     AndroidAudio.setIgnoreAudioFocus(v);
++    // iOS：对应 AVAudioSession 的 .mixWithOthers，需要重启音频会话才生效
++    IosNowPlayingSync.instance.setMixWithOthers(v);
+     notifyListeners();
+   }
+ 
+diff --git a/app/lib/main.dart b/app/lib/main.dart
+index 83b96f7..6c4b90e 100644
+--- a/app/lib/main.dart
++++ b/app/lib/main.dart
+@@ -27,6 +27,7 @@ import 'services/app_data_service.dart';
+ import 'services/app_log.dart';
+ import 'services/shortcut_service.dart';
+ import 'services/sleep_timer.dart';
++import 'services/ios_now_playing_bridge.dart';
+ import 'services/clipboard_watcher.dart';
+ import 'services/desktop_lyrics_overlay.dart';
+ import 'services/android_audio.dart';
+@@ -60,7 +61,9 @@ Future<void> main() async {
+   AndroidNetwork.init();
+   await StartupTrace.stage('state', appState.loadFromRust);
+   await StartupTrace.stage('downloads', DownloadManager.instance.init);
+-  if (appState.lyricsLibraryBroadcastOn) {
++  // iOS：该 HTTP 广播服务会在 App 退到后台后被系统挂起，且需局域网权限，
++  // 启动意义不大（设置页入口也已隐藏），局域网歌词库请改用 kikoeta-LLS。
++  if (!kIsWeb && !Platform.isIOS && appState.lyricsLibraryBroadcastOn) {
+     try {
+       await LyricsLibraryBroadcastService.instance.start();
+     } catch (error, stack) {
+@@ -110,6 +113,12 @@ Future<void> main() async {
+     };
+     _bindMedia3Sync();
+   }
++  // iOS：音频会话 + 锁屏/控制中心遥控（替代 Jetpack Media3）。
++  // 必须在 MediaKit.ensureInitialized() 之后，且要在首次播放前配置好 AVAudioSession，
++  // 否则后台播放会被系统直接切掉。
++  if (!kIsWeb && Platform.isIOS) {
++    _bindIosNowPlaying();
++  }
+   // 播放器为全局单例：退出播放器页后仍把播放状态同步给应用
+   AppPlayer.instance.playing.listen((p) {
+     if (p != appState.playing) {
+@@ -134,9 +143,16 @@ Future<void> main() async {
+     }),
+   );
+   runApp(const KikoetaApp());
+-  UpdateService.startAutoCheck(appState, appNavigatorKey);
++  // iOS 没有可替换的可执行文件，自更新无意义
++  if (!kIsWeb && !Platform.isIOS) {
++    UpdateService.startAutoCheck(appState, appNavigatorKey);
++  }
+   // 剪贴板 RJ 检测（每 3 秒轮询）
+-  ClipboardWatcher.start(appState, appMessengerKey);
++  // iOS 16+ 每次读取剪贴板都会弹系统授权，轮询体验不可接受，直接关闭；
++  // 手动粘贴 RJ 号发起搜索的逻辑不受影响。
++  if (!kIsWeb && !Platform.isIOS) {
++    ClipboardWatcher.start(appState, appMessengerKey);
++  }
+   // Android 13+ 通知权限（媒体通知/锁屏卡片；仅首次弹系统框）
+   if (!kIsWeb && Platform.isAndroid) {
+     AndroidNotification.requestPermission();
+@@ -628,6 +644,102 @@ void _bindMedia3Sync() {
+   });
+ }
+ 
++// ---------------- iOS 锁屏桥接（Now Playing） ----------------
++
++int _lastIosPosition = -1;
++
++/// 启动 iOS 音频会话并接管锁屏遥控。
++///
++/// 锁屏进度不需要每秒推送：系统会依据 elapsedPlaybackTime + playbackRate 自行推进，
++/// 这里只在播放状态、曲目、封面或 seek 后同步（节流在 IosNowPlayingSync 内部）。
++void _bindIosNowPlaying() {
++  final sync = IosNowPlayingSync.instance;
++
++  unawaited(
++    sync.start(
++      mixWithOthers: appState.ignoreAudioFocus,
++      onPlay: () => AppPlayer.instance.play(),
++      onPause: () => AppPlayer.instance.pause(),
++      onToggle: () {
++        if (appState.playing) {
++          AppPlayer.instance.pause();
++        } else {
++          unawaited(_toggleAppPlaybackShortcut());
++        }
++      },
++      onNext: () => unawaited(_mediaNext()),
++      onPrevious: () => unawaited(_mediaPrev()),
++      onSeek: (position) => AppPlayer.instance.player.seek(position),
++      onSkip: (delta) {
++        final target = Duration(
++          milliseconds:
++              (AppPlayer.instance.currentPosition * 1000 +
++                      delta.inMilliseconds)
++                  .clamp(0, 1 << 31)
++                  .toInt(),
++        );
++        AppPlayer.instance.player.seek(target);
++      },
++    ),
++  );
++
++  sync
++    // 来电 / 其他应用抢占
++    ..onInterruptionBegan = () => AppPlayer.instance.pause()
++    // 中断结束：系统建议恢复且用户仍在播放态时才继续
++    ..onInterruptionEnded = (resume) {
++      if (resume && appState.playing) AppPlayer.instance.play();
++    }
++    // 耳机拔出 / 蓝牙断开（受设置里的「拔出耳机暂停」开关控制）
++    ..onHeadphonesUnplugged = () {
++      if (appState.earPause) AppPlayer.instance.pause();
++    };
++
++  AppPlayer.instance.playing.listen((_) => _syncIosNowPlaying());
++  AppPlayer.instance.duration.distinct().listen((_) => _syncIosNowPlaying());
++  AppPlayer.instance.position.listen((d) {
++    // 与 Android 侧一致：位置漂移超过 5 秒才视为 seek
++    if (_lastIosPosition >= 0 && (d - _lastIosPosition).abs() >= 5) {
++      _syncIosNowPlaying();
++    }
++  });
++  appState.addListener(_syncIosNowPlaying);
++  _syncIosNowPlaying();
++}
++
++void _syncIosNowPlaying() {
++  if (kIsWeb || !Platform.isIOS) return;
++  final sync = IosNowPlayingSync.instance;
++  final work = appState.currentWork;
++  final queue = appState.queue;
++  final track = queue.isEmpty
++      ? null
++      : queue[appState.trackIdx.clamp(0, queue.length - 1)];
++  if (work == null || track == null) {
++    // 停止播放后清空锁屏条目（不能用 stop()：那是终态销毁）
++    unawaited(sync.clearNowPlaying());
++    return;
++  }
++  final player = AppPlayer.instance;
++  _lastIosPosition = player.currentPosition;
++  final title = track.title.trim().isNotEmpty
++      ? track.title
++      : (work.title.trim().isNotEmpty ? work.title : work.rj);
++  sync.push(
++    NowPlayingSnapshot(
++      title: title,
++      artist: work.title,
++      artwork: work.coverUrl,
++      duration: Duration(seconds: player.currentDuration),
++      position: Duration(seconds: player.currentPosition),
++      isPlaying: player.isNowPlaying,
++      rate: appState.playbackRate,
++      queueIndex: appState.trackIdx,
++      queueCount: queue.length,
++    ),
++  );
++}
++
+ final AppState appState = AppState();
+ 
+ /// 速度和声道不依赖播放器页面，切歌、后台播放和设置重置共用这份状态。
+diff --git a/app/lib/pages/lyrics_library_page.dart b/app/lib/pages/lyrics_library_page.dart
+index 5c73cd3..b2971b9 100644
+--- a/app/lib/pages/lyrics_library_page.dart
++++ b/app/lib/pages/lyrics_library_page.dart
+@@ -1,4 +1,5 @@
+ import 'dart:async';
++import 'dart:io';
+ 
+ import 'package:file_picker/file_picker.dart';
+ import 'package:flutter/foundation.dart';
+@@ -422,6 +423,19 @@ class _LyricsLibraryPageState extends State<LyricsLibraryPage> {
+           sourceNames[path] = file.name;
+         }
+       } else {
++        // iOS 沙盒里无法按路径读取用户选中的任意文件夹（file_picker 拿到的
++        // security-scoped 目录在导入流程中会读到 0 个文件），改走「文件」App 投放。
++        if (Platform.isIOS) {
++          if (!mounted) return;
++          ScaffoldMessenger.of(context).showSnackBar(
++            const SnackBar(
++              content: Text(
++                'iOS 请用「文件」App 把歌词放到「我的 iPhone › Kikoeta」下，再刷新歌词库。',
++              ),
++            ),
++          );
++          return;
++        }
+         final selection = await LyricsFolderImport.pickDirectory(
+           dialogTitle: l10n.lyricsLibraryPageSelectionDialogTitle,
+         );
+diff --git a/app/lib/pages/player_page.dart b/app/lib/pages/player_page.dart
+index 6e35a6e..789d42c 100644
+--- a/app/lib/pages/player_page.dart
++++ b/app/lib/pages/player_page.dart
+@@ -1421,17 +1421,19 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
+               child: Row(
+                 mainAxisSize: MainAxisSize.min,
+                 children: [
+-                  IconButton(
+-                    onPressed: _toggleDesktopLyrics,
+-                    tooltip: context.l10n.desktopLyrics,
+-                    icon: Icon(
+-                      app.desktopLyricsOn
+-                          ? Icons.lyrics
+-                          : Icons.lyrics_outlined,
+-                      size: 22,
+-                      color: app.desktopLyricsOn ? p.accent : null,
++                  // iOS 没有系统级悬浮歌词，入口隐藏
++                  if (!Platform.isIOS)
++                    IconButton(
++                      onPressed: _toggleDesktopLyrics,
++                      tooltip: context.l10n.desktopLyrics,
++                      icon: Icon(
++                        app.desktopLyricsOn
++                            ? Icons.lyrics
++                            : Icons.lyrics_outlined,
++                        size: 22,
++                        color: app.desktopLyricsOn ? p.accent : null,
++                      ),
+                     ),
+-                  ),
+                   IconButton(
+                     onPressed: _showLyricSettings,
+                     icon: const Icon(Icons.more_horiz, size: 22),
+@@ -1445,6 +1447,8 @@ class _PlayerPageState extends State<PlayerPage> with WidgetsBindingObserver {
+   }
+ 
+   Future<void> _toggleDesktopLyrics() async {
++    // iOS 没有系统级悬浮窗与置顶窗，直接忽略（入口已隐藏，这里兜底）
++    if (Platform.isIOS) return;
+     final l10n = context.l10n;
+     if (!app.desktopLyricsOn && Platform.isAndroid) {
+       final ok = await AndroidLyricsOverlay.instance.requestPermission();
+diff --git a/app/lib/pages/settings_page.dart b/app/lib/pages/settings_page.dart
+index c0ea805..ff284e5 100644
+--- a/app/lib/pages/settings_page.dart
++++ b/app/lib/pages/settings_page.dart
+@@ -732,9 +732,12 @@ class _SettingsPageState extends State<SettingsPage> {
+                 rootVisible: false,
+                 rootEntry: false,
+               ),
+-              _section(
+-                'lyrics_desktop',
+-                context.l10n.settingsPageSectionsSection6,
++              // iOS 没有系统级悬浮歌词（无 WindowManager overlay，也无置顶窗），
++              // 整块桌面歌词设置对 iOS 无效，直接隐藏。
++              if (!Platform.isIOS)
++                _section(
++                  'lyrics_desktop',
++                  context.l10n.settingsPageSectionsSection6,
+                 _group([
+                   _switchRow(
+                     Icons.lyrics_outlined,
+@@ -757,8 +760,10 @@ class _SettingsPageState extends State<SettingsPage> {
+                       app.setDesktopLyricsOn(v);
+                     },
+                   ),
+-                  _switchRow(
+-                    Icons.cell_tower,
++                  // iOS 的后台挂起会让该 HTTP 服务停摆，入口隐藏
++                  if (!Platform.isIOS)
++                    _switchRow(
++                      Icons.cell_tower,
+                     context.l10n.settingsPageSectionsSwitchRow2,
+                     context.l10n.settingsPageSectionsSwitchRow25,
+                     app.lyricsLibraryBroadcastOn,
+@@ -918,7 +923,9 @@ class _SettingsPageState extends State<SettingsPage> {
+                       ),
+                     ),
+                   ),
+-                  if (Platform.isAndroid) ...[
++                  // iOS 同样需要这两项：耳机拔出暂停走 AVAudioSession 路由变更，
++                  // 「忽略音频焦点」对应 .mixWithOthers（见 data.dart 的 setter）。
++                  if (Platform.isAndroid || Platform.isIOS) ...[
+                     _switchRow(
+                       Icons.headphones_outlined,
+                       context.l10n.settingsPageSectionsSwitchRow8,
+diff --git a/app/lib/services/app_paths.dart b/app/lib/services/app_paths.dart
+index 3a0b387..304d16a 100644
+--- a/app/lib/services/app_paths.dart
++++ b/app/lib/services/app_paths.dart
+@@ -7,7 +7,10 @@ import 'package:path_provider/path_provider.dart';
+ ///   不污染 AppData/Temp；注意不能叫 `data/`——那是 Flutter Windows
+ ///   应用包自带的 bundle 目录（flutter_assets / icudtl.dat 所在）。
+ ///   若该目录不可写（如装在 Program Files）则回退到系统应用支持目录。
+-/// - 其他平台（Android / iOS / macOS / Linux）：系统应用支持目录。
++/// - iOS：Documents 目录。配合 Info.plist 的 `UIFileSharingEnabled`，
++///   这是沙盒内唯一对用户可见的目录，用户可以在「文件」App 里直接投放歌词、
++///   备份和已下载音频（Application Support 对用户不可见）。
++/// - Android / macOS / Linux：系统应用支持目录。
+ class AppPaths {
+   static String? _cached;
+ 
+@@ -17,6 +20,9 @@ class AppPaths {
+     String dir;
+     if (Platform.isWindows) {
+       dir = await _portableDir();
++    } else if (Platform.isIOS) {
++      dir = (await getApplicationDocumentsDirectory()).path;
++      await Directory(dir).create(recursive: true);
+     } else {
+       dir = (await getApplicationSupportDirectory()).path;
+       await Directory(dir).create(recursive: true);
