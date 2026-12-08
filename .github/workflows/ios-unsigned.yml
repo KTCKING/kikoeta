@@ -98,16 +98,34 @@ jobs:
           print('Info.plist OK')
           PY
 
-      - name: Build (unsigned)
+      # 不走 `flutter build ios --no-codesign`：新版 Flutter 对 device 构建会强制
+      # 检查 Development Team，--no-codesign 也拦不住。改为只生成配置，再由
+      # xcodebuild 显式关闭签名，顺带拿到完整的构建日志。
+      - name: Generate iOS build config
+        run: |
+          cd app
+          flutter build ios --release --config-only
+
+      - name: Build with xcodebuild (unsigned)
         run: |
           set -o pipefail
-          cd app
-          flutter build ios --release --no-codesign 2>&1 | tee ../build.log
+          cd app/ios
+          xcodebuild \
+            -workspace Runner.xcworkspace \
+            -scheme Runner \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath ../build/ios_dd \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
 
       - name: Package IPA
         run: |
           bash kikoeta-ios-port/package_ipa.sh \
-            app/build/ios/iphoneos/Runner.app \
+            app/build/ios_dd/Build/Products/Release-iphoneos/Runner.app \
             "out/Kikoeta-unsigned-${{ github.run_number }}.ipa"
 
       - name: Upload IPA
