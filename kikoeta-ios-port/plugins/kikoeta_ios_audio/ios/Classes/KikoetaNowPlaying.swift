@@ -21,7 +21,8 @@ final class KikoetaNowPlaying: NSObject, FlutterStreamHandler {
 
   private let artworkCache = NSCache<NSString, MPMediaItemArtwork>()
 
-  init() {
+  // NSObject 已有 init()，子类重写必须显式 override
+  override init() {
     super.init()
     artworkCache.countLimit = 16
   }
