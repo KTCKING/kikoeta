@@ -98,13 +98,13 @@ jobs:
           print('Info.plist OK')
           PY
 
-      # 不走 `flutter build ios --no-codesign`：新版 Flutter 对 device 构建会强制
-      # 检查 Development Team，--no-codesign 也拦不住。改为只生成配置，再由
-      # xcodebuild 显式关闭签名，顺带拿到完整的构建日志。
+      # 不走 `flutter build ios --no-codesign` 的完整构建：新版 Flutter 会在这条
+      # 路径上校验证书/Development Team。`--config-only` 只生成 xcconfig，配合
+      # `--no-codesign` 跳过证书检查，再由 xcodebuild 显式关闭签名，顺带拿到完整日志。
       - name: Generate iOS build config
         run: |
           cd app
-          flutter build ios --release --config-only
+          flutter build ios --release --no-codesign --config-only
 
       - name: Build with xcodebuild (unsigned)
         run: |
