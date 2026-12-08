@@ -119,7 +119,7 @@ index 83b96f7..6c4b90e 100644
 +
 +  sync
 +    // 来电 / 其他应用抢占
-+    ..onInterruptionBegan = () => AppPlayer.instance.pause()
++    ..onInterruptionBegan = () { AppPlayer.instance.pause(); }
 +    // 中断结束：系统建议恢复且用户仍在播放态时才继续
 +    ..onInterruptionEnded = (resume) {
 +      if (resume && appState.playing) AppPlayer.instance.play();

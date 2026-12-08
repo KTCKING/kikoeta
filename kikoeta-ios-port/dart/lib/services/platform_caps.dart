@@ -41,7 +41,7 @@ class PlatformCaps {
   static bool get supportsSelfUpdate => isWindows;
 
   /// 本地歌词库端口广播：iOS 退到后台会被挂起，不适合常驻。
-  static bool supportsLyricsBroadcastServer => !isIOS;
+  static bool get supportsLyricsBroadcastServer => !isIOS;
 
   /// 任意目录扫描：iOS 沙盒只能用文档选择器授权单个目录。
   static bool get supportsFolderScan =>
